@@ -1,0 +1,2 @@
+clickhouse-connect==0.7.19
+psycopg[binary]==3.2.1

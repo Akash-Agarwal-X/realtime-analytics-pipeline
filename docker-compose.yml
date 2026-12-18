@@ -1,0 +1,152 @@
+name: rtap
+
+x-flink-env: &flink-env
+  FLINK_PROPERTIES: |
+    jobmanager.rpc.address: jobmanager
+    taskmanager.numberOfTaskSlots: 4
+    parallelism.default: 2
+    state.backend.type: rocksdb
+    state.checkpoints.dir: file:///data/checkpoints
+    execution.checkpointing.interval: 30s
+    table.local-time-zone: UTC
+
+services:
+  kafka:
+    image: apache/kafka:3.7.0
+    hostname: kafka
+    ports:
+      - "29092:29092"
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093,EXTERNAL://:29092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,EXTERNAL://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_NUM_PARTITIONS: 3
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --list >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 10s
+      retries: 30
+
+  kafka-init:
+    image: apache/kafka:3.7.0
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        for t in events metrics_1m; do
+          /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic $$t --partitions 3 --replication-factor 1
+        done
+    restart: "no"
+
+  generator:
+    build: ./generator
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    environment:
+      KAFKA_BOOTSTRAP: kafka:9092
+      EVENTS_PER_SECOND: ${EVENTS_PER_SECOND:-200}
+      LATE_FRACTION: ${LATE_FRACTION:-0.05}
+
+  jobmanager:
+    build: ./flink
+    command: jobmanager
+    ports:
+      - "8081:8081"
+    environment: *flink-env
+    volumes:
+      - lake:/data
+
+  taskmanager:
+    build: ./flink
+    command: taskmanager
+    depends_on:
+      - jobmanager
+    environment: *flink-env
+    volumes:
+      - lake:/data
+
+  flink-sql:
+    build: ./flink
+    user: flink
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      jobmanager:
+        condition: service_started
+      taskmanager:
+        condition: service_started
+    environment: *flink-env
+    volumes:
+      - lake:/data
+      - ./flink/sql:/opt/sql:ro
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        echo "$$FLINK_PROPERTIES" >> /opt/flink/conf/flink-conf.yaml
+        echo "rest.address: jobmanager" >> /opt/flink/conf/flink-conf.yaml
+        until curl -sf http://jobmanager:8081/overview >/dev/null; do sleep 2; done
+        /opt/flink/bin/sql-client.sh -f /opt/sql/pipeline.sql
+    restart: "no"
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.3
+    ports:
+      - "8123:8123"
+      - "9000:9000"
+    environment:
+      CLICKHOUSE_DB: analytics
+      CLICKHOUSE_USER: app
+      CLICKHOUSE_PASSWORD: app
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
+    volumes:
+      - ./clickhouse:/docker-entrypoint-initdb.d:ro
+      - clickhouse:/var/lib/clickhouse
+    ulimits:
+      nofile: { soft: 262144, hard: 262144 }
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+
+  postgres:
+    image: postgres:16
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_DB: analytics
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    profiles: ["bench"]
+
+  airflow:
+    image: apache/airflow:2.9.3-python3.11
+    command: standalone
+    ports:
+      - "8080:8080"
+    environment:
+      AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "False"
+      _PIP_ADDITIONAL_REQUIREMENTS: clickhouse-connect==0.7.19
+      CLICKHOUSE_HOST: clickhouse
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags:ro
+    depends_on:
+      - clickhouse
+
+volumes:
+  lake:
+  clickhouse:
+  postgres:
